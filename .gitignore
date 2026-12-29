@@ -1,0 +1,12 @@
+*.o
+*.bc
+*.so
+*.gcda
+*.gcno
+*.gcov
+lcov.info
+/results/
+/regression.*
+/output_iso/
+/test_cluster/
+/test_server.log
