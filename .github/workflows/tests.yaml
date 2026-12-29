@@ -8,20 +8,18 @@ on:
 
 jobs:
   tests:
-    runs-on: ubuntu-20.04
+    runs-on: ubuntu-24.04
     env:
       PG: ${{ matrix.postgres-version }}
     strategy:
       fail-fast: false
       matrix:
         postgres-version:
-        - '11'
-        - '12'
-        - '13'
-        - '14'
         - '15'
         - '16'
         - '17'
+        - '18'
+        - '19'
   
     steps:
     - uses: actions/checkout@v2
@@ -66,7 +64,7 @@ jobs:
 
   finish:
     needs: tests
-    runs-on: ubuntu-20.04
+    runs-on: ubuntu-24.04
     steps:
     - name: Coveralls Finished
       uses: coverallsapp/github-action@master
