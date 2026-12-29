@@ -1,0 +1,95 @@
+-- Queries that use parallel workers
+set pg_mon.log_new_query = false;
+create extension pg_mon;
+create table p (x int, y int, z text);
+insert into p select g % 1000, g, repeat('z', 100) from generate_series(1, 50000) g;
+create index p_x on p(x);
+analyze p;
+set parallel_setup_cost = 0;
+set parallel_tuple_cost = 0;
+set min_parallel_table_scan_size = 0;
+set max_parallel_workers_per_gather = 2;
+-- One run must be counted once, however many workers take part
+set enable_indexscan = 'off';
+set enable_indexonlyscan = 'off';
+set enable_bitmapscan = 'off';
+explain (costs off) select sum(y) from p;
+                QUERY PLAN                
+------------------------------------------
+ Finalize Aggregate
+   ->  Gather
+         Workers Planned: 2
+         ->  Partial Aggregate
+               ->  Parallel Seq Scan on p
+(5 rows)
+
+select pg_mon_reset();
+ pg_mon_reset 
+--------------
+ 
+(1 row)
+
+select sum(y) from p;
+    sum     
+------------
+ 1250025000
+(1 row)
+
+select sum(y) from p;
+    sum     
+------------
+ 1250025000
+(1 row)
+
+select sum(y) from p;
+    sum     
+------------
+ 1250025000
+(1 row)
+
+select is_parallel_query, seq_scans, actual_rows,
+       (select sum(f) from unnest(hist_time_freq) f) as runs
+from pg_mon where 'p'::regclass = any(seq_scans);
+ is_parallel_query | seq_scans | actual_rows | runs 
+-------------------+-----------+-------------+------
+ t                 | {p}       |           1 |    3
+(1 row)
+
+-- Parallel bitmap heap scan directly below Gather. On PG18 this corrupted
+-- shared memory when the workers were tracked.
+set enable_seqscan = 'off';
+set enable_bitmapscan = 'on';
+set work_mem = '64kB';
+explain (costs off) select z from p where x < 300;
+              QUERY PLAN              
+--------------------------------------
+ Gather
+   Workers Planned: 2
+   ->  Parallel Bitmap Heap Scan on p
+         Recheck Cond: (x < 300)
+         ->  Bitmap Index Scan on p_x
+               Index Cond: (x < 300)
+(6 rows)
+
+select pg_mon_reset();
+ pg_mon_reset 
+--------------
+ 
+(1 row)
+
+\o /dev/null
+select z from p where x < 300;
+select z from p where x < 300;
+select z from p where x < 300;
+\o
+select is_parallel_query, bitmap_scans, actual_rows,
+       (select sum(f) from unnest(hist_time_freq) f) as runs
+from pg_mon where 'p_x'::regclass = any(bitmap_scans);
+ is_parallel_query | bitmap_scans | actual_rows | runs 
+-------------------+--------------+-------------+------
+ t                 | {p_x}        |       15000 |    3
+(1 row)
+
+--Cleanup
+drop table p;
+drop extension pg_mon;
