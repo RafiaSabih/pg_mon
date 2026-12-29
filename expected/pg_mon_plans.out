@@ -1,0 +1,350 @@
+-- All parts of a plan are looked at, and each run is recorded correctly
+set pg_mon.log_new_query = false;
+set max_parallel_workers_per_gather = 0;
+create extension pg_mon;
+create table a (i int);
+create table b (i int);
+insert into a select generate_series(1, 1000);
+insert into b select generate_series(1, 10);
+create table big (j int, k int, t text);
+insert into big select g % 1000, g % 977, repeat('x', 200) from generate_series(1, 20000) g;
+create index big_j on big (j);
+create index big_k on big (k);
+create table part (i int) partition by range (i);
+create table part_1 partition of part for values from (0) to (100);
+create table part_2 partition of part for values from (100) to (200);
+insert into part select generate_series(0, 199);
+vacuum analyze a, b, big, part;
+-- Partitions
+select pg_mon_reset();
+ pg_mon_reset 
+--------------
+ 
+(1 row)
+
+select count(*) from part;
+ count 
+-------
+   200
+(1 row)
+
+select seq_scans from pg_mon where seq_scans is not null;
+    seq_scans    
+-----------------
+ {part_1,part_2}
+(1 row)
+
+-- UNION ALL
+select pg_mon_reset();
+ pg_mon_reset 
+--------------
+ 
+(1 row)
+
+select count(*) from (select i from a union all select i from b) u;
+ count 
+-------
+  1010
+(1 row)
+
+select seq_scans from pg_mon where seq_scans is not null;
+ seq_scans 
+-----------
+ {a,b}
+(1 row)
+
+-- Subqueries and CTEs that are planned on their own
+select pg_mon_reset();
+ pg_mon_reset 
+--------------
+ 
+(1 row)
+
+select (select max(i) from b), count(*) from a;
+ max | count 
+-----+-------
+  10 |  1000
+(1 row)
+
+select seq_scans from pg_mon where seq_scans is not null;
+ seq_scans 
+-----------
+ {a,b}
+(1 row)
+
+select pg_mon_reset();
+ pg_mon_reset 
+--------------
+ 
+(1 row)
+
+with c as materialized (select i from b) select count(*) from c;
+ count 
+-------
+    10
+(1 row)
+
+select seq_scans, other_scans from pg_mon where seq_scans is not null;
+ seq_scans | other_scans 
+-----------+-------------
+ {b}       | T_CteScan
+(1 row)
+
+select pg_mon_reset();
+ pg_mon_reset 
+--------------
+ 
+(1 row)
+
+select count(*) from (select row_number() over () as r from b) s where r < 5;
+ count 
+-------
+     4
+(1 row)
+
+select seq_scans, other_scans from pg_mon where seq_scans is not null;
+ seq_scans | other_scans 
+-----------+-------------
+ {b}       | 
+(1 row)
+
+-- Bitmap scan that combines two indexes
+set enable_seqscan = off;
+select pg_mon_reset();
+ pg_mon_reset 
+--------------
+ 
+(1 row)
+
+select count(t) from big where j = 5 or k = 7;
+ count 
+-------
+    41
+(1 row)
+
+select bitmap_scans from pg_mon where bitmap_scans is not null;
+ bitmap_scans  
+---------------
+ {big_j,big_k}
+(1 row)
+
+reset enable_seqscan;
+-- TID range scan
+select pg_mon_reset();
+ pg_mon_reset 
+--------------
+ 
+(1 row)
+
+select count(*) > 0 as found from big where ctid < '(3,0)';
+ found 
+-------
+ t
+(1 row)
+
+select other_scans from pg_mon where other_scans <> '';
+  other_scans   
+----------------
+ T_TidRangeScan
+(1 row)
+
+-- A plain EXPLAIN is not a run, but EXPLAIN ANALYZE is
+select pg_mon_reset();
+ pg_mon_reset 
+--------------
+ 
+(1 row)
+
+explain (costs off) select i from b;
+  QUERY PLAN   
+---------------
+ Seq Scan on b
+(1 row)
+
+select count(*) from pg_mon where 'b'::regclass = any(seq_scans);
+ count 
+-------
+     0
+(1 row)
+
+\o /dev/null
+explain analyze select i from b;
+\o
+select actual_rows, hist_actual_rows_freq from pg_mon where 'b'::regclass = any(seq_scans);
+ actual_rows | hist_actual_rows_freq 
+-------------+-----------------------
+          10 | {0,0,1}
+(1 row)
+
+-- The estimate is from the latest run, and each estimate is counted
+set plan_cache_mode = force_custom_plan;
+prepare q(int) as select i from a where i <= $1;
+select pg_mon_reset();
+ pg_mon_reset 
+--------------
+ 
+(1 row)
+
+\o /dev/null
+execute q(1);
+execute q(1000);
+\o
+select expected_rows, actual_rows, hist_est_rows_freq, hist_actual_rows_freq
+from pg_mon where 'a'::regclass = any(seq_scans);
+ expected_rows | actual_rows |  hist_est_rows_freq   | hist_actual_rows_freq 
+---------------+-------------+-----------------------+-----------------------
+          1000 |        1000 | {1,0,0,0,0,0,0,0,0,1} | {1,0,0,0,0,0,0,0,0,1}
+(1 row)
+
+deallocate q;
+reset plan_cache_mode;
+-- Above the last bucket, each run is counted once and the bound grows
+select pg_mon_reset();
+ pg_mon_reset 
+--------------
+ 
+(1 row)
+
+\o /dev/null
+select i from generate_series(1, 1000001) i;
+select i from generate_series(1, 1000003) i;
+select i from generate_series(1, 1000002) i;
+\o
+select hist_actual_rows_bucket_ubounds[20] as last_bound, hist_actual_rows_freq
+from pg_mon where actual_rows > 1000000;
+ last_bound |           hist_actual_rows_freq           
+------------+-------------------------------------------
+    1000003 | {0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,3}
+(1 row)
+
+-- Without plan information, no estimates are recorded
+set pg_mon.plan_info_disable = on;
+select pg_mon_reset();
+ pg_mon_reset 
+--------------
+ 
+(1 row)
+
+select count(*) from b;
+ count 
+-------
+    10
+(1 row)
+
+select expected_rows, actual_rows, seq_scans, hist_est_rows_freq, hist_actual_rows_freq
+from pg_mon where actual_rows = 1 limit 1;
+ expected_rows | actual_rows | seq_scans | hist_est_rows_freq | hist_actual_rows_freq 
+---------------+-------------+-----------+--------------------+-----------------------
+             0 |           1 |           | {0}                | {1}
+(1 row)
+
+reset pg_mon.plan_info_disable;
+-- Users are counted separately
+create role monuser;
+grant select on b to monuser;
+select pg_mon_reset();
+ pg_mon_reset 
+--------------
+ 
+(1 row)
+
+select count(*) from b;
+ count 
+-------
+    10
+(1 row)
+
+set role monuser;
+select count(*) from b;
+ count 
+-------
+    10
+(1 row)
+
+select count(*) from b;
+ count 
+-------
+    10
+(1 row)
+
+reset role;
+select userid::regrole::text = 'monuser' as is_monuser, 
+       dbid = (select oid from pg_database where datname = current_database()) as this_db,
+       seq_scans, (select sum(f) from unnest(hist_time_freq) f) as runs
+from pg_mon where 'b'::regclass = any(seq_scans) order by 1;
+ is_monuser | this_db | seq_scans | runs 
+------------+---------+-----------+------
+ f          | t       | {b}       |    1
+ t          | t       | {b}       |    2
+(2 rows)
+
+-- Queries of other databases are recorded, but without names. The other
+-- database also checks the columns of version 1.0.
+select current_database() as db \gset
+create database regression_pg_mon_other;
+\c regression_pg_mon_other
+create extension pg_mon version '1.0';
+create table elsewhere (i int);
+insert into elsewhere values (1);
+select pg_mon_reset();
+ pg_mon_reset 
+--------------
+ 
+(1 row)
+
+select count(*) from elsewhere;
+ count 
+-------
+     1
+(1 row)
+
+select seq_scans, actual_rows, pg_typeof(hist_time_freq) from pg_mon where seq_scans is not null and not update_query;
+  seq_scans  | actual_rows | pg_typeof 
+-------------+-------------+-----------
+ {elsewhere} |           1 | integer[]
+(1 row)
+
+\c :"db"
+select seq_scans, index_scans, bitmap_scans, pg_typeof(hist_time_freq), count(*) > 0 as recorded
+from pg_mon where dbid = (select oid from pg_database where datname = 'regression_pg_mon_other')
+group by 1, 2, 3, 4;
+ seq_scans | index_scans | bitmap_scans | pg_typeof | recorded 
+-----------+-------------+--------------+-----------+----------
+           |             |              | bigint[]  | t
+(1 row)
+
+drop database regression_pg_mon_other;
+-- When the table is full, the least used queries go first. test.sh sets
+-- pg_mon.max_statements to 100.
+show pg_mon.max_statements;
+ pg_mon.max_statements 
+-----------------------
+ 100
+(1 row)
+
+select pg_mon_reset();
+ pg_mon_reset 
+--------------
+ 
+(1 row)
+
+\o /dev/null
+\set ECHO none
+\o
+select count(*) between 50 and 100 as in_limit from pg_mon;
+ in_limit 
+----------
+ t
+(1 row)
+
+select (select sum(f) from unnest(hist_time_freq) f) as runs from pg_mon where 'b'::regclass = any(seq_scans);
+ runs 
+------
+   20
+(1 row)
+
+--Cleanup
+revoke all on b from monuser;
+drop role monuser;
+drop table a, b, big, part;
+drop extension pg_mon;

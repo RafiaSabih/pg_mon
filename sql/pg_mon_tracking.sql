@@ -9,24 +9,45 @@ insert into n select generate_series(1, 5);
 analyze o;
 analyze n;
 
--- The outer query stays open while the inner one runs. Each must keep its own
--- tables, and must be found again instead of being added on every run.
-create procedure overlap() language plpgsql as $$
-declare
-    r record;
-begin
-    for r in select i from o loop
-        perform count(*) from n;
-    end loop;
-end $$;
+-- A cursor stays open while another query runs. Each must keep its own tables,
+-- and must be found again instead of being added on every run. Before PG18 the
+-- query of a cursor has no query id, so only look for tables that are mixed up.
 select pg_mon_reset();
-call overlap();
-call overlap();
+begin;
+declare c cursor for select i from o;
+fetch 1 from c;
+select count(*) from n;
+close c;
+declare c cursor for select i from o;
+fetch 1 from c;
+select count(*) from n;
+close c;
+commit;
 select seq_scans, actual_rows, (select sum(f) from unnest(hist_time_freq) f) as runs
-from pg_mon where seq_scans is not null order by seq_scans::text;
+from pg_mon where 'n'::regclass = any(seq_scans);
+select count(*) as mixed_up from pg_mon where cardinality(seq_scans) > 1;
 select count(*) = count(distinct queryid) as unique_ids from pg_mon;
 select pg_mon_reset();
 select count(*) as other_entries from pg_mon where seq_scans is not null;
+
+-- Statements in functions, procedures and DO blocks are not top-level
+create procedure nested() language plpgsql as $$
+begin
+    perform count(*) from n;
+end $$;
+create function nested_func() returns void language plpgsql as $$
+begin
+    perform count(*) from n;
+end $$;
+select pg_mon_reset();
+call nested();
+select nested_func();
+do $$ begin perform count(*) from n; end $$;
+select count(*) as nested_entries from pg_mon where seq_scans is not null;
+-- also after an error
+do $$ begin raise exception 'failed'; end $$;
+select count(*) from n;
+select seq_scans from pg_mon where seq_scans is not null;
 
 -- A cursor that is opened in a function and closed at commit. This crashed the
 -- server when pg_stat_statements tracked nested queries.
@@ -63,7 +84,8 @@ reset client_min_messages;
 set pg_mon.log_new_query = false;
 
 --Cleanup
-drop procedure overlap;
+drop procedure nested;
+drop function nested_func;
 drop function open_cursor;
 drop table o;
 drop table n;
