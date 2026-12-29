@@ -21,6 +21,7 @@
 #include "commands/explain.h"
 #include "executor/instrument.h"
 #include "utils/guc.h"
+#include "access/parallel.h"
 
 #include "nodes/plannodes.h"
 #if PG_VERSION_NUM >= 130000
@@ -89,6 +90,17 @@ typedef struct mon_rec
 
 /* Current nesting depth of ExecutorRun calls */
 static int	nesting_level = 0;
+
+/*
+ * Track only top-level queries, and only in the leader process.
+ *
+ * Parallel workers run the executor hooks too, with the same query id as the
+ * leader. They must not be tracked: each worker would be counted as another
+ * run of the query, and allocating instrumentation in a worker when the leader
+ * did not do the same makes the executor use shared memory that the leader
+ * never reserved for it (e.g. in ExecBitmapHeapInitializeWorker in PG18).
+ */
+#define PGMON_TRACK_QUERY() (nesting_level == 0 && !IsParallelWorker())
 
 extern void _PG_init(void);
 #if PG_VERSION_NUM < 150000
@@ -403,7 +415,7 @@ pgmon_ExecutorStart(QueryDesc *queryDesc, int eflags)
         else
                 standard_ExecutorStart(queryDesc, eflags);
 
-    if (queryDesc->plannedstmt->queryId != UINT64CONST(0) && nesting_level == 0)
+    if (queryDesc->plannedstmt->queryId != UINT64CONST(0) && PGMON_TRACK_QUERY())
     {
        /*
         * Set up to track total elapsed time in ExecutorRun.Make sure the space
@@ -504,7 +516,7 @@ _ER_hook
 static void
 pgmon_ExecutorFinish(QueryDesc *queryDesc)
 {
-    if (queryDesc->planstate->instrument && nesting_level == 0)
+    if (queryDesc->planstate->instrument && PGMON_TRACK_QUERY())
     {
        temp_entry.first_tuple_time = queryDesc->planstate->instrument->firsttuple * 1000;
     }
@@ -543,7 +555,7 @@ pgmon_ExecutorEnd(QueryDesc *queryDesc)
 {
     uint64		queryId = queryDesc->plannedstmt->queryId;
 
-    if (queryId != UINT64CONST(0) && queryDesc->totaltime && nesting_level == 0)
+    if (queryId != UINT64CONST(0) && queryDesc->totaltime && PGMON_TRACK_QUERY())
     {
             /*
              * Make sure stats accumulation is done.
