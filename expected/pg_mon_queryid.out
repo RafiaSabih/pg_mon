@@ -1,0 +1,62 @@
+-- Queries are tracked with the default compute_query_id. test.sh runs this
+-- test with and without pg_stat_statements loaded.
+set pg_mon.log_new_query = false;
+create extension pg_mon;
+create table q (i int);
+insert into q select generate_series(1, 10);
+show compute_query_id;
+ compute_query_id 
+------------------
+ auto
+(1 row)
+
+select pg_mon_reset();
+ pg_mon_reset 
+--------------
+ 
+(1 row)
+
+select count(*) from q;
+ count 
+-------
+    10
+(1 row)
+
+select count(*) from q;
+ count 
+-------
+    10
+(1 row)
+
+select queryid <> 0 as has_queryid, seq_scans, actual_rows,
+       (select sum(f) from unnest(hist_time_freq) f) as runs
+from pg_mon where 'q'::regclass = any(seq_scans);
+ has_queryid | seq_scans | actual_rows | runs 
+-------------+-----------+-------------+------
+ t           | {q}       |           1 |    2
+(1 row)
+
+-- Turning query ids off still disables tracking
+set compute_query_id = 'off';
+select pg_mon_reset();
+ pg_mon_reset 
+--------------
+ 
+(1 row)
+
+select count(*) from q;
+ count 
+-------
+    10
+(1 row)
+
+select count(*) from pg_mon;
+ count 
+-------
+     0
+(1 row)
+
+reset compute_query_id;
+--Cleanup
+drop table q;
+drop extension pg_mon;
