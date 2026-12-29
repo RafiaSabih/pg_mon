@@ -9,7 +9,7 @@ endif
 EXTENSION = pg_mon
 DATA = pg_mon--1.0.sql
 
-REGRESS = pg_mon pg_mon_parallel
+REGRESS = pg_mon pg_mon_parallel pg_mon_queryid pg_mon_pgss
 
 PG_CONFIG = pg_config
 PGXS := $(shell $(PG_CONFIG) --pgxs)

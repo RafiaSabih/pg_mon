@@ -22,6 +22,11 @@
 #include "executor/instrument.h"
 #include "utils/guc.h"
 #include "access/parallel.h"
+#if PG_VERSION_NUM >= 160000
+#include "nodes/queryjumble.h"
+#elif PG_VERSION_NUM >= 140000
+#include "utils/queryjumble.h"
+#endif
 
 #include "nodes/plannodes.h"
 #if PG_VERSION_NUM >= 130000
@@ -293,6 +298,14 @@ _PG_init(void)
 {
         if (!process_shared_preload_libraries_in_progress)
 		    return;
+
+#if PG_VERSION_NUM >= 140000
+        /*
+         * Queries without a query id are not tracked, so ask the server to
+         * compute one when compute_query_id is set to auto (the default).
+         */
+        EnableQueryId();
+#endif
 
         DefineCustomIntVariable("pg_mon.max_statements",
                                 "Sets the maximum number of statements tracked by pg_mon.",
