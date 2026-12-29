@@ -44,8 +44,6 @@
 #include "parser/parsetree.h"
 #include "storage/spin.h"
 
-#include "tcop/utility.h"
-
 Datum		pg_mon(PG_FUNCTION_ARGS);
 Datum		pg_mon_reset(PG_FUNCTION_ARGS);
 
@@ -80,7 +78,7 @@ PG_MODULE_MAGIC;
 /* GUC variables */
 static bool CONFIG_PLAN_INFO_IMMEDIATE = false;
 static bool CONFIG_PLAN_INFO_DISABLE = false;
-static bool CONFIG_LOG_NEW_QUERY = true;
+static bool CONFIG_LOG_NEW_QUERY = false;
 static int MON_HT_SIZE = 5000;
 
 #define MON_COLS  20
@@ -116,6 +114,24 @@ typedef struct mon_rec
         slock_t		mutex;
 }mon_rec;
 
+/*
+ * A query that is being executed and tracked by this backend.
+ *
+ * Several top-level queries can be open at the same time, for example when a
+ * cursor is read while other queries run, so each of them needs its own
+ * record. It is allocated in the query's memory context and leaves the list
+ * when that context goes away, also after an error.
+ */
+typedef struct tracked_query
+{
+        QueryDesc *queryDesc;
+        mon_rec rec;
+        MemoryContextCallback callback;
+        struct tracked_query *next;
+}tracked_query;
+
+static tracked_query *tracked_queries = NULL;
+
 /* Current nesting depth of ExecutorRun calls */
 static int	nesting_level = 0;
 
@@ -149,7 +165,6 @@ static ExecutorStart_hook_type prev_ExecutorStart = NULL;
 static ExecutorRun_hook_type prev_ExecutorRun = NULL;
 static ExecutorFinish_hook_type prev_ExecutorFinish = NULL;
 static ExecutorEnd_hook_type prev_ExecutorEnd = NULL;
-static ProcessUtility_hook_type prev_ProcessUtility = NULL;
 static void pgmon_ExecutorStart(QueryDesc *queryDesc, int eflags);
 
 #if PG_VERSION_NUM < 180000
@@ -180,54 +195,12 @@ static void ER_hook(QueryDesc *queryDesc, ScanDirection direction,
 
 static void pgmon_ExecutorFinish(QueryDesc *queryDesc);
 static void pgmon_ExecutorEnd(QueryDesc *queryDesc);
-static void pgmon_plan_store(QueryDesc *queryDesc);
-static void pgmon_exec_store(QueryDesc *queryDesc);
+static void pgmon_plan_store(tracked_query *query);
+static void pgmon_exec_store(tracked_query *query);
+static tracked_query *start_tracking(QueryDesc *queryDesc);
+static void stop_tracking(void *arg);
+static tracked_query *find_tracked_query(QueryDesc *queryDesc);
 
-#if PG_VERSION_NUM < 130000
-static void PU_hook(PlannedStmt *pstmt, const char *queryString,
-						   ProcessUtilityContext context, ParamListInfo params,
-						   QueryEnvironment *queryEnv,
-						   DestReceiver *dest, char *completionTag);
-#define _PU_HOOK \
-    static void PU_hook(PlannedStmt *pstmt, const char *queryString,\
-						   ProcessUtilityContext context, ParamListInfo params, \
-						   QueryEnvironment *queryEnv, \
-						   DestReceiver *dest, char *completionTag)
-#define _prev_hook \
-        prev_ProcessUtility(pstmt, queryString, context, params, queryEnv, dest, completionTag)
-#define _standard_ProcessUtility \
-        standard_ProcessUtility(pstmt, queryString, context, params, queryEnv, dest, completionTag)
-#elif PG_VERSION_NUM >= 130000 && PG_VERSION_NUM < 140000
-static void PU_hook(PlannedStmt *pstmt, const char *queryString,
-									ProcessUtilityContext context, ParamListInfo params,
-									QueryEnvironment *queryEnv,
-									DestReceiver *dest, QueryCompletion *qc);
-
-#define _PU_HOOK \
-    static void PU_hook(PlannedStmt *pstmt, const char *queryString,\
-						   ProcessUtilityContext context, ParamListInfo params, \
-						   QueryEnvironment *queryEnv, \
-						   DestReceiver *dest, QueryCompletion *qc)
-#define _prev_hook \
-        prev_ProcessUtility(pstmt, queryString, context, params, queryEnv, dest, qc)
-#define _standard_ProcessUtility \
-        standard_ProcessUtility(pstmt, queryString, context, params, queryEnv, dest, qc)
-#else
-static void PU_hook(PlannedStmt *pstmt, const char *queryString,
-									bool readOnlyTree,
-                                    ProcessUtilityContext context, ParamListInfo params,
-									QueryEnvironment *queryEnv,
-                                    DestReceiver *dest, QueryCompletion *qc);
-#define _PU_HOOK \
-    static void PU_hook(PlannedStmt *pstmt, const char *queryString, bool readOnlyTree, \
-						   ProcessUtilityContext context, ParamListInfo params, \
-						   QueryEnvironment *queryEnv, \
-						   DestReceiver *dest, QueryCompletion *qc)
-#define _prev_hook \
-        prev_ProcessUtility(pstmt, queryString, readOnlyTree, context, params, queryEnv, dest, qc)
-#define _standard_ProcessUtility \
-        standard_ProcessUtility(pstmt, queryString, readOnlyTree, context, params, queryEnv, dest, qc)
-#endif
 #if (PG_VERSION_NUM >= 150000)
 static shmem_request_hook_type prev_shmem_request_hook = NULL;
 static void ourextension_shmem_request(void);
@@ -240,7 +213,8 @@ static void shmem_shutdown(int code, Datum arg);
 static void plan_tree_traversal(QueryDesc *query, Plan *plan, mon_rec *entry);
 static void update_histogram(volatile mon_rec *entry, AddHist);
 static void pg_mon_reset_internal(void);
-static mon_rec * create_or_get_entry(mon_rec temp_entry, int64 queryId, QueryDesc *queryDesc);
+static mon_rec * create_or_get_entry(const mon_rec *rec, bool *is_new);
+static void log_new_query(QueryDesc *queryDesc);
 static void scan_info(Plan *subplan, mon_rec *entry, QueryDesc *queryDesc);
 static const char * scan_string(NodeTag type);
 
@@ -260,12 +234,6 @@ static int64 row_bucket_bounds[ROWNUMBUCKETS] = {
                                         1000, 2000, 3000, 4000, 5000, 10000,
                                         30000, 50000, 70000, 100000, 1000000
                                         };
-
-/*
- * Keep a temporary record to store the plan information of the
- * current query
- */
-static mon_rec temp_entry;
 
 /*
  * shmem_shutdown hook
@@ -340,7 +308,7 @@ _PG_init(void)
                                                             NULL,
                                                             NULL);
         DefineCustomBoolVariable("pg_mon.log_new_query",
-                                                            "Log the new query.",
+                                                            "Log the text of a query when it is first recorded.",
                                                             NULL,
                                                             &CONFIG_LOG_NEW_QUERY,
                                                             CONFIG_LOG_NEW_QUERY,
@@ -372,8 +340,6 @@ _PG_init(void)
         ExecutorFinish_hook = pgmon_ExecutorFinish;
         prev_ExecutorEnd = ExecutorEnd_hook;
         ExecutorEnd_hook = pgmon_ExecutorEnd;
-        prev_ProcessUtility = ProcessUtility_hook;
-	    ProcessUtility_hook = PU_hook;
 }
 
 #if (PG_VERSION_NUM >= 150000)
@@ -403,7 +369,6 @@ _PG_fini(void)
         ExecutorRun_hook = prev_ExecutorRun;
         ExecutorFinish_hook = prev_ExecutorFinish;
         ExecutorEnd_hook = prev_ExecutorEnd;
-        ProcessUtility_hook = prev_ProcessUtility;
 }
 #endif
 /*
@@ -456,8 +421,10 @@ pgmon_ExecutorStart(QueryDesc *queryDesc, int eflags)
         else
                 standard_ExecutorStart(queryDesc, eflags);
 
-    if (queryDesc->plannedstmt->queryId != UINT64CONST(0) && PGMON_TRACK_QUERY())
+    if (mon_ht && queryDesc->plannedstmt->queryId != UINT64CONST(0) && PGMON_TRACK_QUERY())
     {
+       tracked_query *query;
+
        /*
         * Set up to track total elapsed time in ExecutorRun.Make sure the space
         * is allocated in the per-query context so it will go away at ExecutorEnd.
@@ -494,17 +461,74 @@ pgmon_ExecutorStart(QueryDesc *queryDesc, int eflags)
 
         queryDesc->instrument_options |= INSTRUMENT_ROWS;
 
-        memset(&temp_entry, 0, sizeof(mon_rec));
-        temp_entry.queryid = queryDesc->plannedstmt->queryId;
-
-        /* Add the bucket boundaries for the entry */
-        memcpy(temp_entry.query_time_buckets, bucket_bounds, sizeof(bucket_bounds));
-        memcpy(temp_entry.actual_row_buckets, row_bucket_bounds, sizeof(row_bucket_bounds));
-        memcpy(temp_entry.est_row_buckets, row_bucket_bounds, sizeof(row_bucket_bounds));
+        query = start_tracking(queryDesc);
 
         if (!CONFIG_PLAN_INFO_DISABLE)
-            pgmon_plan_store(queryDesc);
+            pgmon_plan_store(query);
     }
+}
+
+/*
+ * Remember that this query is tracked, with an empty record for it.
+ */
+static tracked_query *
+start_tracking(QueryDesc *queryDesc)
+{
+        MemoryContext cxt = queryDesc->estate->es_query_cxt;
+        tracked_query *query = MemoryContextAllocZero(cxt, sizeof(tracked_query));
+
+        query->queryDesc = queryDesc;
+        query->rec.queryid = queryDesc->plannedstmt->queryId;
+
+        /* Add the bucket boundaries for the entry */
+        memcpy(query->rec.query_time_buckets, bucket_bounds, sizeof(bucket_bounds));
+        memcpy(query->rec.actual_row_buckets, row_bucket_bounds, sizeof(row_bucket_bounds));
+        memcpy(query->rec.est_row_buckets, row_bucket_bounds, sizeof(row_bucket_bounds));
+
+        query->next = tracked_queries;
+        tracked_queries = query;
+
+        query->callback.func = stop_tracking;
+        query->callback.arg = query;
+        MemoryContextRegisterResetCallback(cxt, &query->callback);
+
+        return query;
+}
+
+/*
+ * Memory context callback: the query is over, normally or by an error.
+ */
+static void
+stop_tracking(void *arg)
+{
+        tracked_query **p;
+
+        for (p = &tracked_queries; *p != NULL; p = &(*p)->next)
+        {
+            if (*p == (tracked_query *) arg)
+            {
+                *p = (*p)->next;
+                break;
+            }
+        }
+}
+
+/*
+ * Return the tracked query, or NULL if this query is not tracked. A query that
+ * is started at one nesting level can end at another one, e.g. a cursor that is
+ * opened in a function and closed at commit, so nesting_level can not tell.
+ */
+static tracked_query *
+find_tracked_query(QueryDesc *queryDesc)
+{
+        tracked_query *query;
+
+        for (query = tracked_queries; query != NULL; query = query->next)
+        {
+            if (query->queryDesc == queryDesc)
+                return query;
+        }
+        return NULL;
 }
 
 /*
@@ -549,9 +573,11 @@ _ER_hook
 static void
 pgmon_ExecutorFinish(QueryDesc *queryDesc)
 {
-    if (queryDesc->planstate->instrument && PGMON_TRACK_QUERY())
+    tracked_query *query = find_tracked_query(queryDesc);
+
+    if (query)
     {
-       temp_entry.first_tuple_time = PGMON_TIME_TO_MS(queryDesc->planstate->instrument->firsttuple);
+       query->rec.first_tuple_time = PGMON_TIME_TO_MS(queryDesc->planstate->instrument->firsttuple);
     }
     nesting_level++;
 
@@ -586,9 +612,9 @@ pgmon_ExecutorFinish(QueryDesc *queryDesc)
 static void
 pgmon_ExecutorEnd(QueryDesc *queryDesc)
 {
-    uint64		queryId = queryDesc->plannedstmt->queryId;
+    tracked_query *query = find_tracked_query(queryDesc);
 
-    if (queryId != UINT64CONST(0) && PGMON_QUERY_INSTR(queryDesc) && PGMON_TRACK_QUERY())
+    if (query)
     {
             /*
              * Make sure stats accumulation is done.
@@ -600,7 +626,7 @@ pgmon_ExecutorEnd(QueryDesc *queryDesc)
             InstrEndLoop(queryDesc->planstate->instrument);
 
             /* Save query information */
-            pgmon_exec_store(queryDesc);
+            pgmon_exec_store(query);
     }
 
     if (prev_ExecutorEnd)
@@ -609,48 +635,18 @@ pgmon_ExecutorEnd(QueryDesc *queryDesc)
             standard_ExecutorEnd(queryDesc);
 }
 
-/*
- * ProcessUtility hook
- */
-_PU_HOOK
-{
-    if (CONFIG_LOG_NEW_QUERY)
-    {
-        switch (nodeTag(pstmt->utilityStmt))
-        {
-            case T_AlterRoleStmt:
-                break;
-            default:
-                ereport(LOG, (errmsg("new query registered from pg_mon"), errhint("%s", queryString)));
-                break;
-        }
-    }
-    if (prev_ProcessUtility)
-    {
-        _prev_hook;
-    }
-    else
-    {
-        _standard_ProcessUtility;
-    }
-}
-
 static void
-pgmon_plan_store(QueryDesc *queryDesc)
+pgmon_plan_store(tracked_query *query)
 {
+        QueryDesc *queryDesc = query->queryDesc;
         mon_rec  *entry = NULL;
         volatile mon_rec *e;
-
-        /* Safety check... */
-        if (!mon_ht)
-                return;
-
-        Assert(queryDesc != NULL);
+        bool is_new = false;
 
         if (!CONFIG_PLAN_INFO_DISABLE)
         {
-            plan_tree_traversal(queryDesc, queryDesc->plannedstmt->planTree, &temp_entry);
-            temp_entry.current_expected_rows = queryDesc->planstate->plan->plan_rows;
+            plan_tree_traversal(queryDesc, queryDesc->plannedstmt->planTree, &query->rec);
+            query->rec.current_expected_rows = queryDesc->planstate->plan->plan_rows;
         }
 
         /*
@@ -660,39 +656,46 @@ pgmon_plan_store(QueryDesc *queryDesc)
         if (CONFIG_PLAN_INFO_IMMEDIATE && !CONFIG_PLAN_INFO_DISABLE)
         {
             LWLockAcquire(mon_lock, LW_SHARED);
-            entry = create_or_get_entry(temp_entry, temp_entry.queryid, queryDesc);
+            entry = create_or_get_entry(&query->rec, &is_new);
 
-            e = (volatile mon_rec *) entry;
-            SpinLockAcquire(&e->mutex);
-            update_histogram(e, EST_ROWS);
-            SpinLockRelease(&e->mutex);
+            if (entry)
+            {
+                e = (volatile mon_rec *) entry;
+                SpinLockAcquire(&e->mutex);
+                update_histogram(e, EST_ROWS);
+                SpinLockRelease(&e->mutex);
+            }
             LWLockRelease(mon_lock);
+
+            if (is_new)
+                log_new_query(queryDesc);
         }
 }
 
 static void
-pgmon_exec_store(QueryDesc *queryDesc)
+pgmon_exec_store(tracked_query *query)
 {
+        QueryDesc *queryDesc = query->queryDesc;
+        const mon_rec *rec = &query->rec;
         mon_rec  *entry = NULL;
         volatile mon_rec *e;
-        int64	queryId = queryDesc->plannedstmt->queryId;
+        bool is_new = false;
         bool is_present = false;
         int i, j;
 
-        Assert(queryDesc!= NULL);
-
-        /* Safety check... */
-        if (!mon_ht)
-                return;
-
         LWLockAcquire(mon_lock, LW_SHARED);
-        entry = create_or_get_entry(temp_entry, queryId, queryDesc);
+        entry = create_or_get_entry(rec, &is_new);
+        if (!entry)
+        {
+            LWLockRelease(mon_lock);
+            return;
+        }
 
         e = (volatile mon_rec *) entry;
         SpinLockAcquire(&e->mutex);
 
         e->current_total_time = PGMON_TIME_TO_MS(PGMON_QUERY_INSTR(queryDesc)->total); //(in msec)
-        e->first_tuple_time = temp_entry.first_tuple_time;
+        e->first_tuple_time = rec->first_tuple_time;
         update_histogram(e, QUERY_TIME);
         e->current_actual_rows = PGMON_QUERY_ROWS(queryDesc);
         update_histogram(e, ACTUAL_ROWS);
@@ -716,11 +719,11 @@ pgmon_exec_store(QueryDesc *queryDesc)
          */
         if (!CONFIG_PLAN_INFO_DISABLE)
         {
-            for (j = 0; j < MAX_TABLES && temp_entry.seq_scans[j] != 0; j++)
+            for (j = 0; j < MAX_TABLES && rec->seq_scans[j] != 0; j++)
             {
                 for (i = 0; i < MAX_TABLES && entry->seq_scans[i] != 0; i++)
                 {
-                    if (temp_entry.seq_scans[j] == entry->seq_scans[i])
+                    if (rec->seq_scans[j] == entry->seq_scans[i])
                     {
                         is_present = true;
                         break;
@@ -728,16 +731,16 @@ pgmon_exec_store(QueryDesc *queryDesc)
                 }
                 if (!is_present && i < MAX_TABLES)
                 {
-                    entry->seq_scans[i] = temp_entry.seq_scans[j];
+                    entry->seq_scans[i] = rec->seq_scans[j];
                 }
                 is_present = false;
             }
 
-            for (j = 0; j < MAX_TABLES && temp_entry.index_scans[j] != 0; j++)
+            for (j = 0; j < MAX_TABLES && rec->index_scans[j] != 0; j++)
             {
                 for (i = 0; i < MAX_TABLES && entry->index_scans[i] != 0; i++)
                 {
-                    if (temp_entry.index_scans[j] == entry->index_scans[i])
+                    if (rec->index_scans[j] == entry->index_scans[i])
                     {
                         is_present = true;
                         break;
@@ -745,16 +748,16 @@ pgmon_exec_store(QueryDesc *queryDesc)
                 }
                 if (!is_present && i < MAX_TABLES)
                 {
-                    entry->index_scans[i] = temp_entry.index_scans[j];
+                    entry->index_scans[i] = rec->index_scans[j];
                 }
                 is_present = false;
             }
 
-            for (j = 0; j < MAX_TABLES && temp_entry.bitmap_scans[j] != 0; j++)
+            for (j = 0; j < MAX_TABLES && rec->bitmap_scans[j] != 0; j++)
             {
                 for (i = 0; i < MAX_TABLES && entry->bitmap_scans[i] != 0; i++)
                 {
-                    if (temp_entry.bitmap_scans[j] == entry->bitmap_scans[i])
+                    if (rec->bitmap_scans[j] == entry->bitmap_scans[i])
                     {
                         is_present = true;
                         break;
@@ -762,34 +765,41 @@ pgmon_exec_store(QueryDesc *queryDesc)
                 }
                 if (!is_present && i < MAX_TABLES)
                 {
-                    entry->bitmap_scans[i] = temp_entry.bitmap_scans[j];
+                    entry->bitmap_scans[i] = rec->bitmap_scans[j];
                 }
                 is_present = false;
             }
-            if (entry->NestedLoopJoin < temp_entry.NestedLoopJoin)
-                entry->NestedLoopJoin = temp_entry.NestedLoopJoin;
-            if (entry->HashJoin < temp_entry.HashJoin)
-                entry->HashJoin = temp_entry.HashJoin;
-            if (entry->MergeJoin < temp_entry.MergeJoin)
-                entry->MergeJoin = temp_entry.MergeJoin;
+            if (entry->NestedLoopJoin < rec->NestedLoopJoin)
+                entry->NestedLoopJoin = rec->NestedLoopJoin;
+            if (entry->HashJoin < rec->HashJoin)
+                entry->HashJoin = rec->HashJoin;
+            if (entry->MergeJoin < rec->MergeJoin)
+                entry->MergeJoin = rec->MergeJoin;
         }
 
         SpinLockRelease(&e->mutex);
         LWLockRelease(mon_lock);
+
+        if (is_new)
+            log_new_query(queryDesc);
 }
 
 /*
- * Find the required hash table entry if not found then copy the
- * contents of temp_entry, otherwise return the entry. The caller should have
- * shared lock on hash_table which could be upgraded to exclusive mode, if new
- * entry has to be added.
+ * Find the hash table entry for the record, or add a copy of the record if
+ * there is none, and then set is_new. The caller should have shared lock on
+ * hash_table which could be upgraded to exclusive mode, if new entry has to be
+ * added.
+ *
+ * Returns NULL if there is no shared memory left for a new entry. The user's
+ * query must not fail only because it can not be recorded.
  */
-static mon_rec * create_or_get_entry(mon_rec temp_entry, int64 queryId, QueryDesc *queryDesc)
+static mon_rec * create_or_get_entry(const mon_rec *rec, bool *is_new)
 {
     mon_rec *entry = NULL;
     bool found = false;
 
-    entry = (mon_rec *) hash_search(mon_ht, &queryId, HASH_FIND, &found);
+    *is_new = false;
+    entry = (mon_rec *) hash_search(mon_ht, &rec->queryid, HASH_FIND, &found);
 
     if (!entry)
     {
@@ -806,22 +816,46 @@ static mon_rec * create_or_get_entry(mon_rec temp_entry, int64 queryId, QueryDes
             pg_mon_reset_internal();
         }
 
-        entry = (mon_rec *) hash_search(mon_ht, &queryId, HASH_ENTER, &found);
+        entry = (mon_rec *) hash_search(mon_ht, &rec->queryid, HASH_ENTER_NULL, &found);
 
-        if (!found)
+        if (entry && !found)
         {
-            *entry = temp_entry;
+            /* The key is the same in the record, so this does not change it */
+            *entry = *rec;
             SpinLockInit(&entry->mutex);
-
-            /* Since this is a new query,  log the query text */
-            if (CONFIG_LOG_NEW_QUERY)
-            {
-                ereport(LOG, (errmsg("new query registered from pg_mon"), errhint("%s", queryDesc->sourceText)));
-            }
+            *is_new = true;
         }
     }
 
     return entry;
+}
+
+/*
+ * Log the text of a query that was added to the hash table. Call this without
+ * holding a lock.
+ */
+static void
+log_new_query(QueryDesc *queryDesc)
+{
+    const char *text = queryDesc->sourceText;
+    int location = queryDesc->plannedstmt->stmt_location;
+    int len = queryDesc->plannedstmt->stmt_len;
+
+    if (!CONFIG_LOG_NEW_QUERY || text == NULL)
+        return;
+
+    /*
+     * The source text can hold other statements, even ones with a password, so
+     * log only the part that belongs to this query. For the same reason leave
+     * out the STATEMENT line, which has the whole text.
+     */
+    text = CleanQuerytext(text, &location, &len);
+
+    ereport(LOG,
+            (errmsg("new query registered from pg_mon"),
+             errhint("%.*s", len, text),
+             errhidestmt(true),
+             errhidecontext(true)));
 }
 
 static void
@@ -1167,6 +1201,12 @@ pg_mon(PG_FUNCTION_ARGS)
 Datum
 pg_mon_reset(PG_FUNCTION_ARGS)
 {
+    /* hash table must exist already */
+    if (!mon_ht)
+            ereport(ERROR,
+                            (errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+                             errmsg("pg_mon must be loaded via shared_preload_libraries")));
+
     LWLockAcquire(mon_lock, LW_EXCLUSIVE);
     pg_mon_reset_internal();
     LWLockRelease(mon_lock);
