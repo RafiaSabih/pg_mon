@@ -49,6 +49,29 @@ PG_FUNCTION_INFO_V1(pg_mon_reset);
 
 PG_MODULE_MAGIC;
 
+/*
+ * PG19 split the instrumentation of a whole query from that of a plan node,
+ * renamed QueryDesc.totaltime, and keeps the times as instr_time instead of
+ * seconds in a double.
+ */
+#if PG_VERSION_NUM >= 190000
+#define PGMON_QUERY_INSTR(queryDesc) ((queryDesc)->query_instr)
+#define PGMON_ALLOC_QUERY_INSTR() InstrAlloc(INSTRUMENT_ALL)
+#define PGMON_ALLOC_NODE_INSTR() InstrAllocNode(INSTRUMENT_ALL, false)
+#define PGMON_TIME_TO_MS(t) INSTR_TIME_GET_MILLISEC(t)
+#define PGMON_QUERY_ROWS(queryDesc) ((queryDesc)->estate->es_total_processed)
+#else
+#define PGMON_QUERY_INSTR(queryDesc) ((queryDesc)->totaltime)
+#if PG_VERSION_NUM >= 140000
+#define PGMON_ALLOC_QUERY_INSTR() InstrAlloc(1, INSTRUMENT_ALL, false)
+#else
+#define PGMON_ALLOC_QUERY_INSTR() InstrAlloc(1, INSTRUMENT_ALL)
+#endif
+#define PGMON_ALLOC_NODE_INSTR() PGMON_ALLOC_QUERY_INSTR()
+#define PGMON_TIME_TO_MS(t) ((t) * 1000)
+#define PGMON_QUERY_ROWS(queryDesc) ((queryDesc)->totaltime->ntuples)
+#endif
+
 /* GUC variables */
 static bool CONFIG_PLAN_INFO_IMMEDIATE = false;
 static bool CONFIG_PLAN_INFO_DISABLE = false;
@@ -391,8 +414,13 @@ shmem_startup(void)
         memset(&info, 0, sizeof(info));
         info.keysize = sizeof(uint64);
         info.entrysize = sizeof(mon_rec);
+#if PG_VERSION_NUM >= 190000
+        mon_ht = ShmemInitHash("mon_hash", MON_HT_SIZE,
+                                &info, HASH_ELEM | HASH_BLOBS);
+#else
         mon_ht = ShmemInitHash("mon_hash", MON_HT_SIZE, MON_HT_SIZE,
                                 &info, HASH_ELEM | HASH_BLOBS);
+#endif
         mon_lock = &(GetNamedLWLockTranche("mon_lock"))->lock;
         LWLockRelease(AddinShmemInitLock);
 
@@ -421,7 +449,7 @@ pgmon_ExecutorStart(QueryDesc *queryDesc, int eflags)
         * Set up to track total elapsed time in ExecutorRun.Make sure the space
         * is allocated in the per-query context so it will go away at ExecutorEnd.
         */
-        if(queryDesc->totaltime == NULL)
+        if(PGMON_QUERY_INSTR(queryDesc) == NULL)
         {
             /*
              * We need to be in right memory context before allocating. Similar
@@ -432,11 +460,7 @@ pgmon_ExecutorStart(QueryDesc *queryDesc, int eflags)
             MemoryContext oldcxt;
 
             oldcxt = MemoryContextSwitchTo(queryDesc->estate->es_query_cxt);
-            #if PG_VERSION_NUM < 140000
-                queryDesc->totaltime = InstrAlloc(1, INSTRUMENT_ALL);
-            #else
-                queryDesc->totaltime = InstrAlloc(1, INSTRUMENT_ALL, false);
-            #endif
+            PGMON_QUERY_INSTR(queryDesc) = PGMON_ALLOC_QUERY_INSTR();
 
             MemoryContextSwitchTo(oldcxt);
         }
@@ -450,11 +474,7 @@ pgmon_ExecutorStart(QueryDesc *queryDesc, int eflags)
             MemoryContext oldcxt;
 
             oldcxt = MemoryContextSwitchTo(queryDesc->estate->es_query_cxt);
-            #if PG_VERSION_NUM < 140000
-                queryDesc->planstate->instrument = InstrAlloc(1, INSTRUMENT_ALL);
-            #else
-                queryDesc->planstate->instrument = InstrAlloc(1, INSTRUMENT_ALL, false);
-            #endif
+            queryDesc->planstate->instrument = PGMON_ALLOC_NODE_INSTR();
 
             MemoryContextSwitchTo(oldcxt);
         }
@@ -518,7 +538,7 @@ pgmon_ExecutorFinish(QueryDesc *queryDesc)
 {
     if (queryDesc->planstate->instrument && PGMON_TRACK_QUERY())
     {
-       temp_entry.first_tuple_time = queryDesc->planstate->instrument->firsttuple * 1000;
+       temp_entry.first_tuple_time = PGMON_TIME_TO_MS(queryDesc->planstate->instrument->firsttuple);
     }
     nesting_level++;
 
@@ -555,13 +575,15 @@ pgmon_ExecutorEnd(QueryDesc *queryDesc)
 {
     uint64		queryId = queryDesc->plannedstmt->queryId;
 
-    if (queryId != UINT64CONST(0) && queryDesc->totaltime && PGMON_TRACK_QUERY())
+    if (queryId != UINT64CONST(0) && PGMON_QUERY_INSTR(queryDesc) && PGMON_TRACK_QUERY())
     {
             /*
              * Make sure stats accumulation is done.
              * (Note: it's okay if several levels of hook all do this.)
              */
+#if PG_VERSION_NUM < 190000
             InstrEndLoop(queryDesc->totaltime);
+#endif
             InstrEndLoop(queryDesc->planstate->instrument);
 
             /* Save query information */
@@ -656,10 +678,10 @@ pgmon_exec_store(QueryDesc *queryDesc)
         e = (volatile mon_rec *) entry;
         SpinLockAcquire(&e->mutex);
 
-        e->current_total_time = queryDesc->totaltime->total * 1000; //(in msec)
+        e->current_total_time = PGMON_TIME_TO_MS(PGMON_QUERY_INSTR(queryDesc)->total); //(in msec)
         e->first_tuple_time = temp_entry.first_tuple_time;
         update_histogram(e, QUERY_TIME);
-        e->current_actual_rows = queryDesc->totaltime->ntuples;
+        e->current_actual_rows = PGMON_QUERY_ROWS(queryDesc);
         update_histogram(e, ACTUAL_ROWS);
 
         /*
