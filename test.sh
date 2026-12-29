@@ -16,10 +16,10 @@ set -e
 
 readonly pwfile=$(tempfile)
 echo -n $PGPASSWORD > $pwfile
-initdb --pwfile=$pwfile --auth=md5
+initdb --pwfile=$pwfile --auth=scram-sha-256
 
 trap cleanup QUIT TERM EXIT
 
 pg_ctl start -w -o "--shared_preload_libraries=pg_mon,pg_stat_statements --unix_socket_directories=$PGHOST"
 
-make USE_PGXS=1 installcheck || diff -u expected/pg_mon.out results/pg_mon.out
+make USE_PGXS=1 installcheck || { cat regression.diffs; exit 1; }
