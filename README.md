@@ -57,11 +57,7 @@ text itself. It also works without `pg_stat_statements`.
 
    ```
    shared_preload_libraries = 'pg_mon, pg_stat_statements'
-   pg_mon.log_new_query = off
    ```
-
-   Read [Logging and passwords](#logging-and-passwords) before you leave
-   `pg_mon.log_new_query` on, which is the default.
 
 3. Restart PostgreSQL. A reload is not enough.
 
@@ -72,7 +68,20 @@ text itself. It also works without `pg_stat_statements`.
    CREATE EXTENSION pg_stat_statements;
    ```
 
-Always do step 3 before step 4. pg_mon only works when it is preloaded.
+pg_mon only works when it is preloaded. Without step 2 and 3, the view reports an
+error.
+
+### Updating from 1.0
+
+Install the new version, restart PostgreSQL, and run this in each database that has
+the extension:
+
+```sql
+ALTER EXTENSION pg_mon UPDATE;
+```
+
+Since 1.1, only superusers and members of `pg_read_all_stats` can read the view, and
+`pg_mon.log_new_query` is off by default. See [Access](#access).
 
 pg_mon needs query identifiers. It asks PostgreSQL to compute them, so the
 default `compute_query_id = auto` works. With `compute_query_id = off`, nothing is
@@ -240,7 +249,7 @@ latest, so confirm a finding with `EXPLAIN (ANALYZE)`.
 SELECT pg_mon_reset();
 ```
 
-This clears pg_mon for the whole server, not only for the current database. It does
+Only superusers can do this by default. It clears pg_mon for the whole server, not only for the current database. It does
 not clear `pg_stat_statements`.
 
 ## The pg_mon view
@@ -289,21 +298,23 @@ When a value is above the last bound, the last bound grows to that value.
 | Setting | Default | Change needs | Meaning |
 |---|---|---|---|
 | `pg_mon.max_statements` | `5000` | Restart | Number of distinct queries to keep. The default uses about 8 MB of shared memory. |
-| `pg_mon.log_new_query` | `on` | Superuser | Write query text to the server log. See below. |
+| `pg_mon.log_new_query` | `off` | Superuser | Write the text of each query to the server log when it is first recorded, including literal values. |
 | `pg_mon.plan_info_immediate` | `off` | Superuser | Record the plan facts when a query starts instead of when it ends, so long-running queries appear earlier. Adds some locking. |
 | `pg_mon.plan_info_disable` | `off` | Superuser | Do not record scans, joins or estimated rows. Times and actual rows are still recorded. |
 
-### Logging and passwords
+## Access
 
-While `pg_mon.log_new_query` is on, pg_mon writes to the server log:
+The statistics cover the queries of all users, so by default:
 
-- the text of each query when it is first recorded, including literal values
-- the text of **every** utility command, such as `BEGIN`, `COMMIT`, `SET` and
-  `CREATE ROLE`, each time it runs
+- superusers and members of `pg_read_all_stats` can read the view. `pg_monitor`
+  includes that role, so a typical monitoring user already has access.
+- only superusers can call `pg_mon_reset()`
 
-`ALTER ROLE` commands are skipped, but `CREATE ROLE ... PASSWORD '...'` is not, so
-a password can end up in the log in plain text. We recommend `off` for production
-servers.
+To let another role reset the statistics:
+
+```sql
+GRANT EXECUTE ON FUNCTION pg_mon_reset() TO some_role;
+```
 
 ## Things to know
 
@@ -316,15 +327,6 @@ servers.
   the database you are connected to. Entries from another database show a number, or
   the wrong name if the same number exists in both. Compare entries only for the
   database you are connected to.
-- **Any user can read the view.** Users can see the names of tables that others
-  query. To limit this:
-
-  ```sql
-  REVOKE SELECT ON pg_mon FROM PUBLIC;
-  REVOKE EXECUTE ON FUNCTION pg_mon() FROM PUBLIC;
-  REVOKE EXECUTE ON FUNCTION pg_mon_reset() FROM PUBLIC;
-  ```
-
 - **Queries inside functions are not recorded.** Only the outer query is. Statements
   in `DO` blocks and procedures are recorded.
 
@@ -336,12 +338,6 @@ servers.
   that no table was scanned.
 - A plain `EXPLAIN` without `ANALYZE` counts as a run with zero time and zero rows.
 - A run that returns more rows than the last row bucket can be counted twice.
-- If two queries are open at the same time in one session, for example a query inside
-  a loop over another query in a `DO` block, their plan facts can be mixed up. In heavy
-  use this can fill pg_mon's memory and make queries fail with `out of shared memory`
-  until the server is restarted.
-- Do not combine pg_mon with `pg_stat_statements.track = all`. Closing a cursor that was
-  opened inside a function can then crash the server.
 
 ## Development
 
