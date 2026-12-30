@@ -20,7 +20,7 @@ initdb --pwfile=$pwfile --auth=scram-sha-256
 
 trap cleanup QUIT TERM EXIT
 
-pg_ctl start -w -o "--shared_preload_libraries=pg_mon,pg_stat_statements --unix_socket_directories=$PGHOST"
+pg_ctl start -w -o "--shared_preload_libraries=pg_mon,pg_stat_statements --pg_mon.max_statements=100 --unix_socket_directories=$PGHOST"
 
 make USE_PGXS=1 installcheck || { cat regression.diffs; exit 1; }
 
