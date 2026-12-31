@@ -73,8 +73,8 @@ error.
 
 ### Updating from 1.0
 
-Install the new version, restart PostgreSQL, and run this in each database that has
-the extension:
+See the [changelog](CHANGELOG.md) for what is different. Install the new version,
+restart PostgreSQL, and run this in each database that has the extension:
 
 ```sql
 ALTER EXTENSION pg_mon UPDATE;

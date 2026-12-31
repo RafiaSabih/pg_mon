@@ -1,0 +1,48 @@
+{
+   "name": "pg_mon",
+   "abstract": "Histograms of execution times and row counts, and plan facts, for each query",
+   "description": "pg_mon shows how queries behave over time. For each query it keeps histograms of execution times, actual rows and estimated rows, and the tables, indexes and joins used by its plans.",
+   "version": "1.1.0",
+   "maintainer": "Rafia Sabih",
+   "license": {
+      "MIT": "https://opensource.org/license/mit"
+   },
+   "prereqs": {
+      "runtime": {
+         "requires": {
+            "PostgreSQL": "15.0.0"
+         }
+      }
+   },
+   "provides": {
+      "pg_mon": {
+         "abstract": "Histograms of execution times and row counts, and plan facts, for each query",
+         "file": "pg_mon--1.0--1.1.sql",
+         "docfile": "README.md",
+         "version": "1.1.0"
+      }
+   },
+   "resources": {
+      "homepage": "https://github.com/RafiaSabih/pg_mon",
+      "bugtracker": {
+         "web": "https://github.com/RafiaSabih/pg_mon/issues"
+      },
+      "repository": {
+         "url": "https://github.com/RafiaSabih/pg_mon.git",
+         "web": "https://github.com/RafiaSabih/pg_mon",
+         "type": "git"
+      }
+   },
+   "generated_by": "Rafia Sabih",
+   "meta-spec": {
+      "version": "1.0.0",
+      "url": "https://pgxn.org/meta/spec.txt"
+   },
+   "tags": [
+      "monitoring",
+      "statistics",
+      "performance",
+      "histogram",
+      "query plan"
+   ]
+}
