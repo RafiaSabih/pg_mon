@@ -1,6 +1,6 @@
 # Changelog
 
-## 1.1 (not released yet)
+## 1.1.0 (2026-12-31)
 
 The first release. Earlier code in the repository had version 1.0.
 
